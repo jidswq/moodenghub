@@ -1,0 +1,2393 @@
+--[[
+    FF Zone Toolkit — Free Fire Zone (MAX) · v1.0
+    place 128305027942532 · universe 10778274769 · lobby rigs + map (Mapa_mansion / Mapa_Principal ...)
+
+    What is inside
+      ESP          boxes, name + distance, health bar, tracer, occluded dim (Drawing only)
+      Aimbot       camera lock at render priority 4.0 — inside the window between the
+                   game camera write (3.4–3.5) and its crosshair raycast (4.45–4.5),
+                   so the game's own Mouse.WorldPosition / bullet direction follow it
+      Silent Aim   overwrites Mouse.WorldPosition each frame. Everything else in Gun.Shoot()
+                   (Config seed, spread, Trace, Remotes.Shoot + Remotes.Hit) is left to the game.
+      Ballistic    WeaponBallistics.ShotSpread -> 0 (straight pellet lines), RecoilKick -> 0, 0
+                   (no camera kick/sway), Head Lock = nearest enemy head written into
+                   Mouse.WorldPosition every frame so every bullet lands on the head
+      Auto Shoot   triggerbot: while a bullet target is locked and in line of sight,
+                   fires with mouse1 press/release (the game's own input path) with live
+                   ammo / reload checks and per-shot hold + gap timing
+      Hit Log      listens to Events.Hitmarker (fired by Gun.Shoot for every local hit)
+                   and Remotes.Hitmarker for damage numbers, totals, 5s DPS and a small
+                   Drawing overlay
+
+    Visible Only
+      Target picking (Aimbot / Silent / HeadLock) skips occluded candidates inside the
+      search loop and takes the next visible one instead of nulling the nearest.
+
+    Team check
+      ReplicatedStorage.Modules.Damage:PlayerCanDamage(self, humanoid) == false  -> ally.
+      Falls back to scanning ReplicatedStorage.Squads when the module is not loaded.
+
+    Anti-ESP
+      Drawing objects only. No Highlight / BoxHandleAdornment / SelectionBox /
+      HandleAdornment instances are created, so AntiESPClient (ReporteESP) sees nothing.
+
+    Keys
+      RightControl  show / hide the window   (rebind in Settings)
+      RightShift    panic: ESP + Aimbot + Silent off
+
+    Config: ffzone_config.json in the executor workspace folder (auto-saved).
+]]
+
+-- teardown of a previous copy loaded without live-reload
+do
+    local okOld, old = pcall(function()
+        return getgenv().__ffzone
+    end)
+    if okOld and type(old) == "table" and type(old.destroy) == "function" then
+        pcall(old.destroy)
+    end
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+
+local lp = Players.LocalPlayer
+
+local BIND_NAME = "FFZoneToolkitRender"
+local SILENT_BIND_NAME = "FFZoneToolkitSilent"
+-- Measured live: the game's camera write lands in (3.4, 3.5]; its crosshair ray
+-- (which fills Mouse.WorldPosition from CurrentCamera at the screen centre) lands
+-- in (4.45, 4.5]. Anything bound in [3.5, 4.45] is seen by BOTH the renderer and
+-- that ray, so camera aim at 4.0 feeds the game's own bullet direction. A second
+-- bind at 6.0 runs after the ray and writes Mouse.WorldPosition directly (Silent).
+local RENDER_PRIORITY = 4.0
+local SILENT_PRIORITY = 6.0
+local CONFIG_PATH = "ffzone_config.json"
+
+-- config
+
+local function defaultConfig()
+    return {
+        ESP = {
+            Enabled = true,
+            TeamCheck = true,
+            Box = true,
+            Name = true,
+            Distance = true,
+            Health = true,
+            Tracer = true,
+            VisibleCheck = true,
+            MaxDist = 600,
+        },
+        AIM = {
+            Enabled = false,
+            TeamCheck = true,
+            WallCheck = true,
+            Sticky = true,
+            HoldToAim = true,
+            FOV = 220,
+            Smooth = 8,
+            Hitbox = "Head",
+            MaxDist = 450,
+        },
+        SILENT = {
+            Enabled = false,
+            TeamCheck = true,
+            WallCheck = true,
+            Sticky = true,
+            FOV = 160,
+            Hitbox = "Head",
+            MaxDist = 450,
+        },
+        BALLISTIC = {
+            NoSpread = true, -- WeaponBallistics.ShotSpread -> 0 (straight line, no bloom)
+            NoRecoil = true, -- WeaponBallistics.RecoilKick -> 0, 0 (no camera kick / sway)
+            HeadLock = true, -- every bullet redirected to the head (works even with Silent off)
+            HeadFOV = 220,
+            HeadMaxDist = 450,
+            HeadWallCheck = true, -- Head Lock visible-only picker
+        },
+        TRIGGER = {
+            Enabled = false, -- auto shoot while a bullet target is locked and visible
+            HoldMs = 60, -- how long mouse1 stays down per shot (proven to fire 1-2 rounds)
+            GapMs = 100, -- pause between press cycles
+            AimError = 12, -- px tolerance when only Aimbot steers (camera lock)
+            RequireVisible = true, -- never fire when the line to the target is blocked
+            RequireAmmo = true, -- never fire with an empty magazine / while reloading
+        },
+        HITLOG = {
+            Enabled = true, -- record hit damage from Events.Hitmarker / Remotes.Hitmarker
+            ShowOverlay = true, -- Drawing text line in the match HUD
+        },
+        UI = {
+            ToggleKey = "RightControl",
+            ShowFov = true,
+        },
+    }
+end
+
+local CFG = defaultConfig()
+local configState = { loaded = false, savedAt = 0, error = "" }
+
+local function mergeInto(dst, src)
+    for k, v in pairs(src) do
+        local cur = dst[k]
+        if cur ~= nil then
+            if type(v) == "table" and type(cur) == "table" then
+                mergeInto(cur, v)
+            elseif type(v) == type(cur) then
+                dst[k] = v
+            end
+        end
+    end
+end
+
+local RUNTIME = {
+    frame = 0,
+    entities = 0,
+    enemies = 0,
+    allies = 0,
+    espDrawn = 0,
+    aimActive = false,
+    aimTarget = "-",
+    silentActive = false,
+    silentTarget = "-",
+    silentOverrides = 0,
+    headLockActive = false,
+    overrideMode = "-",
+    overrideTarget = "-",
+    triggerActive = false,
+    triggerTarget = "-",
+    triggerShots = 0,
+    hitCount = 0,
+    hitDamage = 0,
+    lastHit = 0,
+}
+
+local STICKY = {
+    aim = { model = nil },
+    silent = { model = nil },
+    head = { model = nil },
+}
+
+-- silent aim override chosen in the main bind (priority 4.0), applied in the late bind (6.0)
+local silentPending = nil
+
+-- auto shoot (triggerbot) state
+--   mode "hold"  : Auto weapons stay held while a bullet target is valid (native FireRate)
+--   mode "pulse" : Semi / Burst / unknown pulse with HoldMs + GapMs
+--   awaitingUp   : a mouse1release that has not shown up in UserInputService yet; retried
+--                  a few frames because executor input released inside a render step can lag
+local TRIG = {
+    down = false,
+    mode = "idle",
+    releaseAt = 0,
+    nextShotAt = 0,
+    shots = 0,
+    lastSkip = "",
+    awaitingUp = false,
+    awaitingUpAt = 0,
+    retries = 0,
+}
+
+local function triggerRelease()
+    if TRIG.down then
+        TRIG.down = false
+        TRIG.mode = "idle"
+        if type(mouse1release) == "function" then
+            pcall(mouse1release)
+            TRIG.awaitingUp = true
+            TRIG.awaitingUpAt = os.clock()
+        end
+    end
+end
+
+-- debug switches (getgenv().__ffzone.debug.flags): forceMatch draws ESP outside a match
+local FLAGS = {
+    forceMatch = false,
+    forceFight = false,
+}
+
+local COLORS = {
+    Enemy = Color3.fromRGB(255, 84, 84),
+    Ally = Color3.fromRGB(96, 165, 255),
+    Bot = Color3.fromRGB(255, 176, 76),
+    Outline = Color3.fromRGB(0, 0, 0),
+    HealthLow = Color3.fromRGB(255, 70, 70),
+    HealthHigh = Color3.fromRGB(92, 255, 136),
+    BarBack = Color3.fromRGB(16, 16, 16),
+    Fov = Color3.fromRGB(255, 255, 255),
+    FovLocked = Color3.fromRGB(255, 84, 84),
+    SilentFov = Color3.fromRGB(90, 210, 255),
+    HeadFov = Color3.fromRGB(255, 205, 80),
+}
+
+local function saveConfig()
+    if type(writefile) ~= "function" then
+        configState.error = "writefile missing"
+        return false
+    end
+    local ok, err = pcall(function()
+        writefile(CONFIG_PATH, HttpService:JSONEncode(CFG))
+    end)
+    if ok then
+        configState.savedAt = os.time()
+        configState.error = ""
+    else
+        configState.error = tostring(err)
+    end
+    return ok
+end
+
+local function loadConfig()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        configState.error = "readfile/isfile missing"
+        return false
+    end
+    local existsOk, exists = pcall(isfile, CONFIG_PATH)
+    if not (existsOk and exists) then
+        return false
+    end
+    local ok, data = pcall(function()
+        local raw = readfile(CONFIG_PATH)
+        if type(raw) ~= "string" or raw == "" then
+            return nil
+        end
+        return HttpService:JSONDecode(raw)
+    end)
+    if not ok or type(data) ~= "table" then
+        configState.error = "bad json: " .. tostring(data)
+        return false
+    end
+    mergeInto(CFG, data)
+    configState.loaded = true
+    configState.error = ""
+    return true
+end
+
+-- team / damage module
+
+local DamageModule = nil
+do
+    local ok, mod = pcall(function()
+        local modules = ReplicatedStorage:WaitForChild("Modules", 10)
+        local damage = modules and modules:WaitForChild("Damage", 10)
+        if damage then
+            return require(damage)
+        end
+    end)
+    if ok and type(mod) == "table" and type(mod.PlayerCanDamage) == "function" then
+        DamageModule = mod
+    end
+end
+
+-- ballistics hooks (straight bullets / no recoil)
+--   Gun.Shoot() calls WeaponBallistics.ShotSpread(...) for the spread angle fed into
+--   WeaponBallistics.Directions, and WeaponBallistics.RecoilKick(...) whose result is
+--   fired as Events.Recoil -> CameraScript Shove() + Sway. Replacing those fields on
+--   the shared module table (require cache) makes every pellet a perfectly straight
+--   line from the muzzle to Mouse.WorldPosition and removes the camera kick.
+--   Original functions still run so the weapon's own state keeps advancing.
+
+local BALLISTIC = {
+    installed = false,
+    module = nil,
+    origSpread = nil,
+    origRecoil = nil,
+    wrapperSpread = nil,
+    wrapperRecoil = nil,
+    err = "",
+}
+
+local function restoreBallistic()
+    local b = BALLISTIC
+    if b.module then
+        if b.wrapperSpread and b.module.ShotSpread == b.wrapperSpread then
+            b.module.ShotSpread = b.origSpread
+        end
+        if b.wrapperRecoil and b.module.RecoilKick == b.wrapperRecoil then
+            b.module.RecoilKick = b.origRecoil
+        end
+    end
+    b.installed = false
+    local reg = getgenv().__ffzoneBallistic
+    if type(reg) == "table" and reg.restore == restoreBallistic then
+        getgenv().__ffzoneBallistic = nil
+    end
+end
+
+local function installBallistic()
+    if BALLISTIC.installed then
+        return true
+    end
+    -- restore a wrapper left behind by a previous copy whose cleanup did not run
+    local prev = getgenv().__ffzoneBallistic
+    if type(prev) == "table" and type(prev.restore) == "function" then
+        pcall(prev.restore)
+    end
+    local ok, mod = pcall(function()
+        local modules = ReplicatedStorage:WaitForChild("Modules", 10)
+        local wb = modules and modules:WaitForChild("WeaponBallistics", 10)
+        if wb then
+            return require(wb)
+        end
+    end)
+    if not (ok and type(mod) == "table" and type(mod.ShotSpread) == "function" and type(mod.RecoilKick) == "function") then
+        BALLISTIC.err = "WeaponBallistics unavailable: " .. tostring(mod)
+        return false
+    end
+    local origSpread, origRecoil = mod.ShotSpread, mod.RecoilKick
+    local function wrapperSpread(a1, a2, a3, a4, a5, a6)
+        local spread, tapped = origSpread(a1, a2, a3, a4, a5, a6)
+        if CFG.BALLISTIC.NoSpread == true then
+            return 0, tapped
+        end
+        return spread, tapped
+    end
+    local function wrapperRecoil(a1, a2, a3, a4, a5)
+        local v, h = origRecoil(a1, a2, a3, a4, a5)
+        if CFG.BALLISTIC.NoRecoil == true then
+            return 0, 0
+        end
+        return v, h
+    end
+    mod.ShotSpread = wrapperSpread
+    mod.RecoilKick = wrapperRecoil
+    BALLISTIC.module = mod
+    BALLISTIC.origSpread = origSpread
+    BALLISTIC.origRecoil = origRecoil
+    BALLISTIC.wrapperSpread = wrapperSpread
+    BALLISTIC.wrapperRecoil = wrapperRecoil
+    BALLISTIC.installed = true
+    BALLISTIC.err = ""
+    getgenv().__ffzoneBallistic = { restore = restoreBallistic, module = mod }
+    return true
+end
+
+local function isAlly(model, hum)
+    if DamageModule then
+        local ok, can = pcall(DamageModule.PlayerCanDamage, DamageModule, lp, hum)
+        if ok and can == false then
+            return true
+        end
+    end
+    local squads = ReplicatedStorage:FindFirstChild("Squads")
+    if squads then
+        for _, squad in ipairs(squads:GetChildren()) do
+            if squad:FindFirstChild(lp.Name) and squad:FindFirstChild(model.Name) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- raycasts
+
+local RayExclude = Enum.RaycastFilterType.Exclude
+local wallParams = RaycastParams.new()
+wallParams.FilterType = RayExclude
+wallParams.IgnoreWater = true
+wallParams.RespectCanCollide = true
+
+local occCache = {}
+local occCacheBody = {}
+local wallFilter = {}
+
+local function rayBlocked(origin, targetPos, model)
+    local char = lp.Character
+    table.clear(wallFilter)
+    wallFilter[1] = char
+    wallFilter[2] = model
+    wallParams.FilterDescendantsInstances = wallFilter
+    local dir = targetPos - origin
+    local dist = dir.Magnitude
+    if dist < 0.75 then
+        return false
+    end
+    local ok, res = pcall(Workspace.Raycast, Workspace, origin, dir, wallParams)
+    if not ok or not res then
+        return false
+    end
+    return res.Distance < dist - 0.9
+end
+
+local function isVisibleCam(camPos, point, model, now)
+    local cached = occCache[model]
+    if cached and (now - cached.t) < 0.12 then
+        return cached.vis
+    end
+    local vis = not rayBlocked(camPos, point, model)
+    occCache[model] = { t = now, vis = vis }
+    return vis
+end
+
+local function isVisibleBody(camPos, point, model, now)
+    local cached = occCacheBody[model]
+    if cached and (now - cached.t) < 0.12 then
+        return cached.vis
+    end
+    local vis = not rayBlocked(camPos, point, model)
+    occCacheBody[model] = { t = now, vis = vis }
+    return vis
+end
+
+-- entities
+
+local function collectEntities(camPos)
+    local list = {}
+    for _, model in ipairs(Workspace:GetChildren()) do
+        if model:IsA("Model") and model ~= lp.Character then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 and hum.MaxHealth < 1e6 then
+                local player = Players:GetPlayerFromCharacter(model)
+                local isBot = model:GetAttribute("IsBot") == true
+                if player or isBot then
+                    local hrp = model:FindFirstChild("HumanoidRootPart")
+                    local head = model:FindFirstChild("Head")
+                    if hrp and head then
+                        local ut = model:FindFirstChild("UpperTorso")
+                        local neck = ut and ut:FindFirstChild("NeckRigAttachment")
+                        local headPos
+                        if neck and ut then
+                            -- centre of the game's own head hitbox (WeaponBallistics.CajaCabeza)
+                            headPos = neck.WorldPosition + ut.CFrame.UpVector * 0.625
+                        else
+                            headPos = head.Position
+                        end
+                        local bodyPos = ut and ut.Position or hrp.Position
+                        local pname
+                        if player then
+                            pname = (player.DisplayName ~= "" and player.DisplayName or player.Name)
+                        else
+                            pname = model.Name
+                        end
+                        list[#list + 1] = {
+                            model = model,
+                            hum = hum,
+                            hrp = hrp,
+                            head = head,
+                            ut = ut,
+                            player = player,
+                            isBot = isBot,
+                            name = pname,
+                            ally = isAlly(model, hum),
+                            hp = hum.Health,
+                            maxHp = hum.MaxHealth,
+                            headPos = headPos,
+                            bodyPos = bodyPos,
+                            dist = (hrp.Position - camPos).Magnitude,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function selectTarget(entities, cam, opts, sticky)
+    local vp = cam.ViewportSize
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
+    local fov = math.clamp(tonumber(opts.FOV) or 100, 10, 900)
+    local maxDist = math.clamp(tonumber(opts.MaxDist) or 400, 10, 3000)
+    local useHead = opts.Hitbox ~= "Body"
+    -- Visible Only: occluded candidates are skipped inside the loop and the next
+    -- visible one is considered (cached raycast, 0.12s — same cache the ESP uses)
+    local visibleOnly = opts.WallCheck == true
+    local camPos = cam.CFrame.Position
+    local now = os.clock()
+    local function isVisible(e, pos)
+        if not visibleOnly then
+            return true
+        end
+        if useHead then
+            return isVisibleCam(camPos, pos, e.model, now)
+        end
+        return isVisibleBody(camPos, pos, e.model, now)
+    end
+
+    if opts.Sticky and sticky and sticky.model then
+        local stickyModel = sticky.model
+        for _, e in ipairs(entities) do
+            if e.model == stickyModel and not (opts.TeamCheck and e.ally) then
+                local aimPos = useHead and e.headPos or e.bodyPos
+                local sp = cam:WorldToViewportPoint(aimPos)
+                if sp.Z > 0 and e.dist <= maxDist * 1.35 then
+                    local dx, dy = sp.X - cx, sp.Y - cy
+                    if dx * dx + dy * dy <= (fov * 1.3) ^ 2 and isVisible(e, aimPos) then
+                        return e, aimPos
+                    end
+                end
+            end
+        end
+    end
+
+    local best, bestScore, bestPos = nil, math.huge, nil
+    for _, e in ipairs(entities) do
+        if not (opts.TeamCheck and e.ally) and e.dist <= maxDist then
+            local aimPos = useHead and e.headPos or e.bodyPos
+            local sp = cam:WorldToViewportPoint(aimPos)
+            if sp.Z > 0 then
+                local dx, dy = sp.X - cx, sp.Y - cy
+                local px = math.sqrt(dx * dx + dy * dy)
+                if px <= fov and isVisible(e, aimPos) then
+                    local score = px + e.dist * 0.01
+                    if score < bestScore then
+                        best, bestScore, bestPos = e, score, aimPos
+                    end
+                end
+            end
+        end
+    end
+
+    if sticky then
+        sticky.model = best and best.model or nil
+    end
+    return best, bestPos
+end
+
+-- the game's Mouse table (WorldPosition / ScreenPosition / Reticle)
+
+local mouseTable = nil
+
+local function getMouseTable()
+    if mouseTable ~= nil then
+        return mouseTable
+    end
+    if type(filtergc) ~= "function" then
+        return nil
+    end
+    local ok, t = pcall(function()
+        return filtergc("table", { Keys = { "WorldPosition", "ScreenPosition", "Reticle" } }, true)
+    end)
+    if ok and type(t) == "table" then
+        mouseTable = t
+    end
+    return mouseTable
+end
+
+-- drawing pool (ESP)
+
+local pool = {}
+local slotHigh = 0
+
+local function resetSlot(s)
+    s.box.Visible = false
+    s.barBack.Visible = false
+    s.barFill.Visible = false
+    s.tracer.Visible = false
+    s.text.Visible = false
+end
+
+local function newSlot()
+    local s = {}
+
+    s.box = Drawing.new("Square")
+    s.box.Filled = false
+    s.box.Thickness = 1
+    s.box.Transparency = 1
+    s.box.Visible = false
+
+    s.barBack = Drawing.new("Square")
+    s.barBack.Filled = true
+    s.barBack.Thickness = 1
+    s.barBack.Color = COLORS.BarBack
+    s.barBack.Transparency = 1
+    s.barBack.Visible = false
+
+    s.barFill = Drawing.new("Square")
+    s.barFill.Filled = true
+    s.barFill.Thickness = 1
+    s.barFill.Transparency = 1
+    s.barFill.Visible = false
+
+    s.tracer = Drawing.new("Line")
+    s.tracer.Thickness = 1
+    s.tracer.Transparency = 1
+    s.tracer.Visible = false
+
+    s.text = Drawing.new("Text")
+    s.text.Center = true
+    s.text.Outline = true
+    s.text.OutlineColor = COLORS.Outline
+    s.text.Transparency = 1
+    s.text.Visible = false
+
+    return s
+end
+
+local function slot(i)
+    local s = pool[i]
+    if not s then
+        s = newSlot()
+        pool[i] = s
+    end
+    resetSlot(s)
+    return s
+end
+
+local function finishSlots(used)
+    for i = used + 1, slotHigh do
+        resetSlot(pool[i])
+    end
+    if used > slotHigh then
+        slotHigh = used
+    end
+end
+
+local fovAim = Drawing.new("Circle")
+fovAim.Filled = false
+fovAim.Thickness = 1.5
+fovAim.Transparency = 0.9
+fovAim.Color = COLORS.Fov
+fovAim.Visible = false
+
+local fovSilent = Drawing.new("Circle")
+fovSilent.Filled = false
+fovSilent.Thickness = 1.5
+fovSilent.Transparency = 0.9
+fovSilent.Color = COLORS.SilentFov
+fovSilent.Visible = false
+
+local fovHead = Drawing.new("Circle")
+fovHead.Filled = false
+fovHead.Thickness = 1.5
+fovHead.Transparency = 0.9
+fovHead.Color = COLORS.HeadFov
+fovHead.Visible = false
+
+-- hit log: the game's own hit feed. Gun.Shoot() fires ReplicatedStorage.Events.Hitmarker
+-- (BindableEvent) for every local trace hit with the damage number it computed;
+-- Remotes.Hitmarker.OnClientEvent is listened to as well for any server-pushed hit.
+-- Hitmarker(a1..a7): a1 = world position, a2 = damage number
+
+local HITLOG = {
+    localConn = nil,
+    remoteConn = nil,
+    hits = 0,
+    damage = 0,
+    localHits = 0,
+    remoteHits = 0,
+    lastDamage = 0,
+    lastAt = 0,
+    error = "",
+    recent = {},
+}
+
+local hitOverlay = Drawing.new("Text")
+hitOverlay.Center = true
+hitOverlay.Outline = true
+hitOverlay.OutlineColor = COLORS.Outline
+hitOverlay.Transparency = 0.95
+hitOverlay.Size = 15
+hitOverlay.Color = Color3.fromRGB(235, 235, 235)
+hitOverlay.Visible = false
+
+local function hitDps5s(now)
+    local list = HITLOG.recent
+    local sum, keep = 0, 0
+    for i = 1, #list do
+        local e = list[i]
+        if now - e.t <= 5 then
+            sum = sum + e.dmg
+            keep = keep + 1
+        end
+    end
+    while #list > keep do
+        table.remove(list, 1)
+    end
+    return math.floor(sum / 5 + 0.5)
+end
+
+local function onHitmarker(pos, dmg, source)
+    if CFG.HITLOG.Enabled ~= true then
+        return
+    end
+    if type(dmg) ~= "number" or dmg <= 0 then
+        return
+    end
+    local now = os.clock()
+    HITLOG.hits = HITLOG.hits + 1
+    HITLOG.damage = HITLOG.damage + dmg
+    if source == "remote" then
+        HITLOG.remoteHits = HITLOG.remoteHits + 1
+    else
+        HITLOG.localHits = HITLOG.localHits + 1
+    end
+    HITLOG.lastDamage = dmg
+    HITLOG.lastAt = now
+    HITLOG.recent[#HITLOG.recent + 1] = { t = now, dmg = dmg }
+    RUNTIME.hitCount = HITLOG.hits
+    RUNTIME.hitDamage = HITLOG.damage
+    RUNTIME.lastHit = dmg
+end
+
+local function hitLogBound()
+    return HITLOG.localConn ~= nil or HITLOG.remoteConn ~= nil
+end
+
+local function connectHitLog()
+    if HITLOG.localConn then
+        pcall(function()
+            HITLOG.localConn:Disconnect()
+        end)
+        HITLOG.localConn = nil
+    end
+    if HITLOG.remoteConn then
+        pcall(function()
+            HITLOG.remoteConn:Disconnect()
+        end)
+        HITLOG.remoteConn = nil
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local bindable = events and events:FindFirstChild("Hitmarker")
+    if bindable and bindable:IsA("BindableEvent") then
+        local ok, conn = pcall(function()
+            return bindable.Event:Connect(function(pos, dmg)
+                onHitmarker(pos, dmg, "local")
+            end)
+        end)
+        if ok and conn then
+            HITLOG.localConn = conn
+        end
+    end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("Hitmarker")
+    if remote and remote:IsA("RemoteEvent") then
+        local ok, conn = pcall(function()
+            return remote.OnClientEvent:Connect(function(pos, dmg)
+                onHitmarker(pos, dmg, "remote")
+            end)
+        end)
+        if ok and conn then
+            HITLOG.remoteConn = conn
+        end
+    end
+    if not hitLogBound() then
+        HITLOG.error = "Events.Hitmarker / Remotes.Hitmarker missing"
+        return false
+    end
+    HITLOG.error = ""
+    return true
+end
+
+local function drawHitOverlay(cam, inMatch, now)
+    if not (inMatch and CFG.HITLOG.Enabled == true and CFG.HITLOG.ShowOverlay == true and hitLogBound()) then
+        hitOverlay.Visible = false
+        return
+    end
+    local vp = cam.ViewportSize
+    hitOverlay.Visible = true
+    hitOverlay.Position = Vector2.new(vp.X * 0.5, 86)
+    hitOverlay.Size = 15
+    hitOverlay.Text = ("HIT LOG  %d hits  ·  %d dmg  ·  %d dps (5s)  ·  last %d"):format(
+        HITLOG.hits,
+        HITLOG.damage,
+        hitDps5s(now),
+        HITLOG.lastDamage
+    )
+    hitOverlay.Color = (now - HITLOG.lastAt) < 0.35 and Color3.fromRGB(255, 230, 90) or Color3.fromRGB(235, 235, 235)
+    hitOverlay.Transparency = 0.95
+end
+
+local BOX_CORNERS = {}
+for _, x in ipairs({ -1, 1 }) do
+    for _, y in ipairs({ -1, 1 }) do
+        for _, z in ipairs({ -1, 1 }) do
+            BOX_CORNERS[#BOX_CORNERS + 1] = { x = x, y = y, z = z }
+        end
+    end
+end
+
+local HALF_WIDTH = 1.05
+local BOTTOM_LOCAL = -3.15
+
+local function drawESP(cam, entities, inRound, now)
+    local cfg = CFG.ESP
+    if not (cfg.Enabled and inRound) then
+        finishSlots(0)
+        RUNTIME.espDrawn = 0
+        return
+    end
+    local vp = cam.ViewportSize
+    local camPos = cam.CFrame.Position
+    local maxDist = math.clamp(tonumber(cfg.MaxDist) or 600, 10, 3000)
+    local used = 0
+
+    for _, e in ipairs(entities) do
+        if not (cfg.TeamCheck and e.ally) and e.dist <= maxDist then
+            local cf = e.hrp.CFrame
+            local topLocal = (e.head.Position.Y - e.hrp.Position.Y) + e.head.Size.Y * 0.5 + 0.15
+            local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+            local okBox = true
+
+            for i = 1, #BOX_CORNERS do
+                local c = BOX_CORNERS[i]
+                local wy = c.y > 0 and topLocal or BOTTOM_LOCAL
+                local world = cf:PointToWorldSpace(Vector3.new(c.x * HALF_WIDTH, wy, c.z * HALF_WIDTH))
+                local sp = cam:WorldToViewportPoint(world)
+                if sp.Z <= 0 then
+                    okBox = false
+                    break
+                end
+                local sx = math.clamp(sp.X, 0, vp.X)
+                local sy = math.clamp(sp.Y, 0, vp.Y)
+                if sx < minX then minX = sx end
+                if sx > maxX then maxX = sx end
+                if sy < minY then minY = sy end
+                if sy > maxY then maxY = sy end
+            end
+
+            if okBox and maxX - minX >= 1 and maxY - minY >= 1 then
+                used = used + 1
+                local s = slot(used)
+
+                local vis = true
+                if cfg.VisibleCheck then
+                    vis = isVisibleCam(camPos, e.headPos, e.model, now)
+                end
+                local alpha = vis and 1 or 0.45
+                local base = e.ally and COLORS.Ally or (e.isBot and COLORS.Bot or COLORS.Enemy)
+                local boxW, boxH = maxX - minX, maxY - minY
+
+                if cfg.Box then
+                    s.box.Visible = true
+                    s.box.Position = Vector2.new(minX, minY)
+                    s.box.Size = Vector2.new(boxW, boxH)
+                    s.box.Color = base
+                    s.box.Transparency = alpha
+                    s.box.Thickness = 1
+                end
+
+                if cfg.Tracer then
+                    s.tracer.Visible = true
+                    s.tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
+                    s.tracer.To = Vector2.new((minX + maxX) * 0.5, maxY)
+                    s.tracer.Color = base
+                    s.tracer.Transparency = alpha
+                    s.tracer.Thickness = 1
+                end
+
+                if cfg.Health then
+                    local frac = math.clamp(e.hp / math.max(e.maxHp, 1), 0, 1)
+                    local barX = minX - 5
+                    s.barBack.Visible = true
+                    s.barBack.Position = Vector2.new(barX, minY)
+                    s.barBack.Size = Vector2.new(3, boxH)
+                    s.barBack.Color = COLORS.BarBack
+                    s.barBack.Transparency = alpha
+                    local fillH = boxH * frac
+                    if fillH >= 0.5 then
+                        s.barFill.Visible = true
+                        s.barFill.Position = Vector2.new(barX, maxY - fillH)
+                        s.barFill.Size = Vector2.new(3, fillH)
+                        s.barFill.Color = COLORS.HealthLow:Lerp(COLORS.HealthHigh, frac)
+                        s.barFill.Transparency = alpha
+                    end
+                end
+
+                if cfg.Name or cfg.Distance then
+                    local label
+                    local prefix = e.isBot and "BOT " or ""
+                    if cfg.Name and cfg.Distance then
+                        label = string.format("%s%s  [%d]", prefix, e.name, math.floor(e.dist + 0.5))
+                    elseif cfg.Name then
+                        label = prefix .. e.name
+                    else
+                        label = string.format("[%d]", math.floor(e.dist + 0.5))
+                    end
+                    s.text.Visible = true
+                    s.text.Text = label
+                    s.text.Size = 13
+                    s.text.Color = base
+                    s.text.Transparency = alpha
+                    s.text.Position = Vector2.new((minX + maxX) * 0.5, minY - 15)
+                end
+            end
+        end
+    end
+
+    finishSlots(used)
+    RUNTIME.espDrawn = used
+end
+
+local function drawFov(cam, inRound)
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local show = CFG.UI.ShowFov == true and inRound
+
+    local aimOn = show and CFG.AIM.Enabled == true
+    fovAim.Visible = aimOn
+    if aimOn then
+        fovAim.Position = center
+        fovAim.Radius = math.clamp(tonumber(CFG.AIM.FOV) or 100, 10, 900)
+        fovAim.Color = RUNTIME.aimActive and COLORS.FovLocked or COLORS.Fov
+    end
+
+    local silentOn = show and CFG.SILENT.Enabled == true
+    fovSilent.Visible = silentOn
+    if silentOn then
+        fovSilent.Position = center
+        fovSilent.Radius = math.clamp(tonumber(CFG.SILENT.FOV) or 100, 10, 900)
+        fovSilent.Color = RUNTIME.silentActive and COLORS.FovLocked or COLORS.SilentFov
+    end
+
+    local headOn = show and CFG.BALLISTIC.HeadLock == true
+    fovHead.Visible = headOn
+    if headOn then
+        fovHead.Position = center
+        fovHead.Radius = math.clamp(tonumber(CFG.BALLISTIC.HeadFOV) or 100, 10, 900)
+        fovHead.Color = RUNTIME.headLockActive and COLORS.FovLocked or COLORS.HeadFov
+    end
+end
+
+-- ui state (forward declared; built further down)
+
+local ui = {}
+local window = nil
+local pushConfigToUI
+local resetConfig
+local panic
+local updateReadouts
+local lastReadout = 0
+local lastHitConnTry = 0
+
+local function setReadout(ctrl, text)
+    if not ctrl then
+        return
+    end
+    local ok = pcall(function()
+        ctrl.ParagraphFrame:SetDesc(text)
+    end)
+    if not ok then
+        pcall(function()
+            ctrl.Desc = text
+        end)
+    end
+end
+
+-- auto shoot (triggerbot): fires through the game's own input path (mouse1 press/release)
+-- while a bullet target is locked (combatTarget from Aimbot / Silent / HeadLock), the line
+-- to it is clear, there is ammo and the weapon is not reloading.
+
+local toolModeCache = setmetatable({}, { __mode = "k" })
+
+local function getToolMode(tool)
+    if not tool then
+        return "Pulse"
+    end
+    local cached = toolModeCache[tool]
+    if cached then
+        return cached
+    end
+    local mode = "Pulse"
+    local cfgMod = tool:FindFirstChild("Config")
+    if cfgMod and cfgMod:IsA("ModuleScript") then
+        local ok, cfg = pcall(require, cfgMod)
+        if ok and type(cfg) == "table" and type(cfg.FireMode) == "string" then
+            mode = cfg.FireMode
+        end
+    end
+    toolModeCache[tool] = mode
+    return mode
+end
+
+local function triggerWatchdog(now)
+    if not TRIG.awaitingUp then
+        return
+    end
+    if type(mouse1release) ~= "function" then
+        TRIG.awaitingUp = false
+        return
+    end
+    if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        TRIG.awaitingUp = false
+        return
+    end
+    if (now - TRIG.awaitingUpAt) > 0.3 then
+        -- stop touching the button after a short window so a real user press is not eaten
+        TRIG.awaitingUp = false
+        return
+    end
+    TRIG.retries = TRIG.retries + 1
+    pcall(mouse1release)
+end
+
+local function updateTrigger(now, canFight, cam, camPos, target)
+    local tcfg = CFG.TRIGGER
+    triggerWatchdog(now)
+    if tcfg.Enabled ~= true or not canFight or type(mouse1press) ~= "function" or type(mouse1release) ~= "function" then
+        triggerRelease()
+        RUNTIME.triggerActive = false
+        RUNTIME.triggerTarget = "-"
+        return
+    end
+    if TRIG.down and TRIG.mode == "pulse" and now >= TRIG.releaseAt then
+        triggerRelease()
+    end
+    if not target then
+        triggerRelease()
+        RUNTIME.triggerActive = false
+        RUNTIME.triggerTarget = "-"
+        TRIG.lastSkip = "no target"
+        return
+    end
+    local skip = nil
+    if tcfg.RequireVisible == true and rayBlocked(camPos, target.pos, target.model) then
+        skip = "blocked"
+    end
+    local char = lp.Character
+    local equipped = char and char:FindFirstChild("Equipped")
+    local tool = equipped and equipped.Value
+    local mt = getMouseTable()
+    if not skip and tcfg.RequireAmmo == true then
+        if not tool then
+            skip = "no weapon"
+        else
+            local ammo = tool:FindFirstChild("Ammo")
+            if ammo and ammo:IsA("IntValue") and ammo.Value <= 0 then
+                skip = "no ammo"
+            end
+        end
+        if not skip and mt and mt.Reticle == "Reloading" then
+            skip = "reloading"
+        end
+    end
+    if not skip and target.source == "aim" then
+        -- only the camera aim is steering the bullet: wait until the crosshair is
+        -- actually on the target before pressing fire
+        local vp = cam.ViewportSize
+        local sp = cam:WorldToViewportPoint(target.pos)
+        if sp.Z <= 0 then
+            skip = "off screen"
+        else
+            local dx, dy = sp.X - vp.X * 0.5, sp.Y - vp.Y * 0.5
+            local err = math.sqrt(dx * dx + dy * dy)
+            if err > math.clamp(tonumber(tcfg.AimError) or 12, 1, 300) then
+                skip = ("aim error %.0fpx"):format(err)
+            end
+        end
+    end
+    if not skip and UserInputService:GetFocusedTextBox() then
+        skip = "typing"
+    end
+    if not skip and type(isrbxactive) == "function" and not isrbxactive() then
+        skip = "window not focused"
+    end
+    if skip then
+        triggerRelease()
+        RUNTIME.triggerActive = false
+        RUNTIME.triggerTarget = "-"
+        TRIG.lastSkip = skip
+        return
+    end
+    RUNTIME.triggerActive = true
+    RUNTIME.triggerTarget = target.name
+    TRIG.lastSkip = ""
+    local fireMode = getToolMode(tool)
+    if fireMode == "Auto" then
+        -- Auto weapons stay held while the target is valid; the game's own Activate
+        -- loop paces rounds at Config.FireRate and stops on its own CanShoot() checks
+        if TRIG.down then
+            return
+        end
+        local ok = pcall(mouse1press)
+        if ok then
+            TRIG.down = true
+            TRIG.mode = "hold"
+            TRIG.releaseAt = math.huge
+            TRIG.shots = TRIG.shots + 1
+            RUNTIME.triggerShots = TRIG.shots
+        end
+        return
+    end
+    -- Semi / Burst (or unknown weapon): pulse with HoldMs + GapMs
+    if TRIG.down then
+        return
+    end
+    if now < TRIG.nextShotAt then
+        return
+    end
+    local hold = math.clamp(tonumber(tcfg.HoldMs) or 60, 10, 500) / 1000
+    local gap = math.clamp(tonumber(tcfg.GapMs) or 100, 0, 1000) / 1000
+    local ok = pcall(mouse1press)
+    if ok then
+        TRIG.down = true
+        TRIG.mode = "pulse"
+        TRIG.releaseAt = now + hold
+        TRIG.nextShotAt = TRIG.releaseAt + gap
+        TRIG.shots = TRIG.shots + 1
+        RUNTIME.triggerShots = TRIG.shots
+    end
+end
+
+-- render frame
+
+local function renderFrame(dt)
+    local now = os.clock()
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    RUNTIME.frame = RUNTIME.frame + 1
+
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local alive = hum ~= nil and hum.Health > 0
+    local status = lp:GetAttribute("LobbyStatus")
+    local onPlane = char ~= nil and char:GetAttribute("OnPlane") == true
+    -- ESP also runs while dead/spectating; aim only while actually playing and alive
+    local inMatch = ((status == "Jugando" or status == "Espectando") and not onPlane) or FLAGS.forceMatch
+    local canFight = (status == "Jugando" and alive and not onPlane) or FLAGS.forceFight
+    local camPos = cam.CFrame.Position
+    local combatTarget = nil
+
+    local entities = {}
+    if inMatch then
+        entities = collectEntities(camPos)
+    end
+    local enemies, allies = 0, 0
+    for i = 1, #entities do
+        if entities[i].ally then
+            allies = allies + 1
+        else
+            enemies = enemies + 1
+        end
+    end
+    RUNTIME.entities = #entities
+    RUNTIME.enemies = enemies
+    RUNTIME.allies = allies
+
+    -- 1) Aimbot: camera lock inside the [3.5, 4.45] window so the game's own
+    --    crosshair ray (priority ~4.5) reads this CFrame into Mouse.WorldPosition
+    if CFG.AIM.Enabled == true and canFight then
+        local target, aimPos = selectTarget(entities, cam, CFG.AIM, STICKY.aim)
+        local holding = (CFG.AIM.HoldToAim ~= true) or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+        if target and holding and aimPos then
+            local want = CFrame.lookAt(camPos, aimPos)
+            local smooth = math.clamp(tonumber(CFG.AIM.Smooth) or 8, 0.5, 40)
+            local speed = 60 / smooth
+            local alpha = math.clamp(1 - math.exp(-speed * dt), 0.01, 1)
+            cam.CFrame = cam.CFrame:Lerp(want, alpha)
+            RUNTIME.aimActive = true
+            RUNTIME.aimTarget = target.name
+            combatTarget = { model = target.model, pos = aimPos, name = target.name, source = "aim" }
+        else
+            if not holding then
+                STICKY.aim.model = nil
+            end
+            RUNTIME.aimActive = false
+            RUNTIME.aimTarget = target and target.name or "-"
+        end
+    else
+        STICKY.aim.model = nil
+        RUNTIME.aimActive = false
+        RUNTIME.aimTarget = "-"
+    end
+
+    -- 2) Bullet redirect: pick the point here, write it into the game's Mouse.WorldPosition
+    --    in the late bind (priority 6) so it survives the game's own crosshair ray (~4.5).
+    --    Gun.Shoot() runs on Heartbeat (after render) and traces camera -> Mouse.WorldPosition,
+    --    so this is the point every pellet of the next shot flies to.
+    --      Silent ON  -> Silent tab settings win (its own FOV / Hitbox)
+    --      else HeadLock -> nearest enemy's head inside HeadFOV, every shot
+    silentPending = nil
+    RUNTIME.headLockActive = false
+    RUNTIME.overrideMode = "-"
+    RUNTIME.overrideTarget = "-"
+    local function writeOverride(pos, name, mode, model)
+        silentPending = pos
+        RUNTIME.overrideMode = mode
+        RUNTIME.overrideTarget = name
+        RUNTIME.silentOverrides = RUNTIME.silentOverrides + 1
+        combatTarget = { model = model, pos = pos, name = name, source = mode }
+    end
+    if canFight and (CFG.SILENT.Enabled == true or CFG.BALLISTIC.HeadLock == true) then
+        local mt = getMouseTable()
+        if mt then
+            local picked
+            if CFG.SILENT.Enabled == true then
+                local target, aimPos = selectTarget(entities, cam, CFG.SILENT, STICKY.silent)
+                if target and aimPos then
+                    picked = { pos = aimPos, name = target.name, mode = "silent", model = target.model }
+                end
+                RUNTIME.silentActive = picked ~= nil
+                RUNTIME.silentTarget = picked and picked.name or "-"
+            else
+                STICKY.silent.model = nil
+                RUNTIME.silentActive = false
+                RUNTIME.silentTarget = "-"
+            end
+
+            if not picked and CFG.BALLISTIC.HeadLock == true then
+                local opts = {
+                    FOV = CFG.BALLISTIC.HeadFOV,
+                    MaxDist = CFG.BALLISTIC.HeadMaxDist,
+                    Hitbox = "Head",
+                    Sticky = true,
+                    TeamCheck = true,
+                    WallCheck = CFG.BALLISTIC.HeadWallCheck == true,
+                }
+                local target, aimPos = selectTarget(entities, cam, opts, STICKY.head)
+                if not target and not opts.WallCheck then
+                    -- no head in FOV: fall back to the nearest enemy body so every
+                    -- bullet still lands on the enemy instead of empty air beside the crosshair
+                    opts.Hitbox = "Body"
+                    opts.Sticky = false
+                    target, aimPos = selectTarget(entities, cam, opts, STICKY.head)
+                end
+                if target and aimPos then
+                    picked = { pos = aimPos, name = target.name, mode = "headlock", model = target.model }
+                    RUNTIME.headLockActive = true
+                end
+            else
+                STICKY.head.model = nil
+            end
+
+            if picked then
+                writeOverride(picked.pos, picked.name, picked.mode, picked.model)
+            end
+        end
+    else
+        STICKY.silent.model = nil
+        STICKY.head.model = nil
+        RUNTIME.silentActive = false
+        RUNTIME.silentTarget = "-"
+    end
+
+    -- 2b) Auto shoot: fires only at the bullet target picked above
+    if not hitLogBound() and (now - lastHitConnTry) > 2 then
+        lastHitConnTry = now
+        connectHitLog()
+    end
+    updateTrigger(now, canFight, cam, camPos, combatTarget)
+
+    -- 3) ESP + FOV circles + hit log overlay
+    drawESP(cam, entities, inMatch, now)
+    drawFov(cam, canFight)
+    drawHitOverlay(cam, inMatch, now)
+
+    if window and (now - lastReadout) >= 0.1 then
+        lastReadout = now
+        if updateReadouts then
+            pcall(updateReadouts)
+        end
+    end
+end
+
+local lastRenderErr = 0
+local function onRender(dt)
+    local ok, err = xpcall(renderFrame, debug.traceback, dt)
+    if not ok then
+        local now = os.clock()
+        if now - lastRenderErr > 5 then
+            lastRenderErr = now
+            warn("[ffzone] render error: " .. tostring(err))
+        end
+    end
+end
+
+-- config helpers (forward declared above)
+
+local saveQueued = false
+local function onChanged()
+    if saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(0.35, function()
+        saveQueued = false
+        saveConfig()
+    end)
+end
+
+local function clearSticky()
+    STICKY.aim.model = nil
+    STICKY.silent.model = nil
+    STICKY.head.model = nil
+    table.clear(occCache)
+    table.clear(occCacheBody)
+end
+
+resetConfig = function()
+    local fresh = defaultConfig()
+    mergeInto(CFG, fresh)
+    clearSticky()
+    if pushConfigToUI then
+        pcall(pushConfigToUI)
+    end
+    saveConfig()
+end
+
+panic = function()
+    CFG.ESP.Enabled = false
+    CFG.AIM.Enabled = false
+    CFG.SILENT.Enabled = false
+    CFG.BALLISTIC.NoSpread = false
+    CFG.BALLISTIC.NoRecoil = false
+    CFG.BALLISTIC.HeadLock = false
+    CFG.TRIGGER.Enabled = false
+    CFG.HITLOG.Enabled = false
+    triggerRelease()
+    hitOverlay.Visible = false
+    clearSticky()
+    RUNTIME.aimActive = false
+    RUNTIME.silentActive = false
+    RUNTIME.headLockActive = false
+    RUNTIME.triggerActive = false
+    RUNTIME.triggerTarget = "-"
+    if pushConfigToUI then
+        pcall(pushConfigToUI)
+    end
+    saveConfig()
+    if window and window.Notify then
+        pcall(function()
+            window:Notify({
+                Title = "PANIC",
+                Content = "ESP, Aimbot, Silent Aim, Ballistic, trigger and hit log are OFF",
+                Duration = 2.5,
+            })
+        end)
+    end
+end
+
+pushConfigToUI = function()
+    local function setToggle(ctrl, value)
+        if not ctrl then
+            return
+        end
+        local ok = pcall(function()
+            ctrl:Set(value, false, window and window.NewElements)
+        end)
+        if not ok then
+            pcall(function()
+                ctrl:Set(value)
+            end)
+        end
+    end
+    local function setSlider(ctrl, value)
+        if ctrl then
+            pcall(function()
+                ctrl:Set(value)
+            end)
+        end
+    end
+    local function setDropdown(ctrl, value)
+        if ctrl then
+            pcall(function()
+                ctrl:Select(value)
+                ctrl:Display()
+            end)
+        end
+    end
+
+    setToggle(ui.espEnabled, CFG.ESP.Enabled)
+    setToggle(ui.espTeamCheck, CFG.ESP.TeamCheck)
+    setToggle(ui.espBox, CFG.ESP.Box)
+    setToggle(ui.espName, CFG.ESP.Name)
+    setToggle(ui.espDist, CFG.ESP.Distance)
+    setToggle(ui.espHealth, CFG.ESP.Health)
+    setToggle(ui.espTracer, CFG.ESP.Tracer)
+    setToggle(ui.espVis, CFG.ESP.VisibleCheck)
+    setSlider(ui.espMaxDist, CFG.ESP.MaxDist)
+
+    setToggle(ui.aimEnabled, CFG.AIM.Enabled)
+    setToggle(ui.aimTeamCheck, CFG.AIM.TeamCheck)
+    setToggle(ui.aimWallCheck, CFG.AIM.WallCheck)
+    setToggle(ui.aimSticky, CFG.AIM.Sticky)
+    setToggle(ui.aimHold, CFG.AIM.HoldToAim)
+    setSlider(ui.aimFov, CFG.AIM.FOV)
+    setSlider(ui.aimSmooth, CFG.AIM.Smooth)
+    setSlider(ui.aimMaxDist, CFG.AIM.MaxDist)
+    setDropdown(ui.aimHitbox, CFG.AIM.Hitbox)
+
+    setToggle(ui.silentEnabled, CFG.SILENT.Enabled)
+    setToggle(ui.silentTeamCheck, CFG.SILENT.TeamCheck)
+    setToggle(ui.silentWallCheck, CFG.SILENT.WallCheck)
+    setToggle(ui.silentSticky, CFG.SILENT.Sticky)
+    setSlider(ui.silentFov, CFG.SILENT.FOV)
+    setSlider(ui.silentMaxDist, CFG.SILENT.MaxDist)
+    setDropdown(ui.silentHitbox, CFG.SILENT.Hitbox)
+
+    setToggle(ui.ballNoSpread, CFG.BALLISTIC.NoSpread)
+    setToggle(ui.ballNoRecoil, CFG.BALLISTIC.NoRecoil)
+    setToggle(ui.ballHeadLock, CFG.BALLISTIC.HeadLock)
+    setToggle(ui.ballHeadWall, CFG.BALLISTIC.HeadWallCheck)
+    setSlider(ui.ballHeadFov, CFG.BALLISTIC.HeadFOV)
+    setSlider(ui.ballHeadMaxDist, CFG.BALLISTIC.HeadMaxDist)
+
+    setToggle(ui.trigEnabled, CFG.TRIGGER.Enabled)
+    setToggle(ui.trigVisible, CFG.TRIGGER.RequireVisible)
+    setToggle(ui.trigAmmo, CFG.TRIGGER.RequireAmmo)
+    setSlider(ui.trigHold, CFG.TRIGGER.HoldMs)
+    setSlider(ui.trigGap, CFG.TRIGGER.GapMs)
+    setSlider(ui.trigAimErr, CFG.TRIGGER.AimError)
+
+    setToggle(ui.hitLogEnabled, CFG.HITLOG.Enabled)
+    setToggle(ui.hitLogOverlay, CFG.HITLOG.ShowOverlay)
+
+    setToggle(ui.showFov, CFG.UI.ShowFov)
+    if ui.toggleKeybind then
+        pcall(function()
+            ui.toggleKeybind:Set(CFG.UI.ToggleKey)
+        end)
+    end
+
+    if CFG.AIM.Enabled ~= true then
+        STICKY.aim.model = nil
+    end
+    if CFG.SILENT.Enabled ~= true then
+        STICKY.silent.model = nil
+    end
+    if CFG.BALLISTIC.HeadLock ~= true then
+        STICKY.head.model = nil
+    end
+end
+
+updateReadouts = function()
+    local status = tostring(lp:GetAttribute("LobbyStatus"))
+    local short = ("lobby=%s · enemies=%d · allies=%d · frame=%d"):format(status, RUNTIME.enemies, RUNTIME.allies, RUNTIME.frame)
+
+    local aimText
+    if CFG.AIM.Enabled ~= true then
+        aimText = "OFF — " .. short
+    elseif RUNTIME.aimActive then
+        aimText = ("LOCKED → %s — %s"):format(RUNTIME.aimTarget, short)
+    else
+        aimText = "ON — no target in FOV — " .. short
+    end
+    setReadout(ui.aimReadout, aimText)
+
+    local silentText
+    if CFG.SILENT.Enabled ~= true then
+        silentText = "OFF — " .. short
+    elseif not mouseTable then
+        silentText = "ON — Mouse table not located (filtergc returned nil)"
+    elseif RUNTIME.silentActive then
+        silentText = ("ON → %s · overrides %d"):format(RUNTIME.silentTarget, RUNTIME.silentOverrides)
+    else
+        silentText = ("ON — no target in FOV · overrides %d"):format(RUNTIME.silentOverrides)
+    end
+    setReadout(ui.silentReadout, silentText)
+
+    local ballText = ("spread %s · recoil %s · headlock %s"):format(
+        CFG.BALLISTIC.NoSpread and "STRAIGHT" or "game",
+        CFG.BALLISTIC.NoRecoil and "ZERO" or "game",
+        CFG.BALLISTIC.HeadLock and "ON" or "OFF"
+    )
+    if RUNTIME.overrideMode ~= "-" then
+        ballText = ballText .. (" · bullet → %s (%s)"):format(RUNTIME.overrideTarget, RUNTIME.overrideMode)
+    elseif CFG.BALLISTIC.HeadLock == true then
+        ballText = ballText .. " · no enemy in Head FOV"
+    end
+    if not BALLISTIC.installed then
+        ballText = ballText .. " · HOOKS MISSING: " .. BALLISTIC.err
+    end
+    setReadout(ui.ballisticReadout, ballText)
+
+    local combatText
+    if CFG.TRIGGER.Enabled ~= true then
+        combatText = "trigger OFF — " .. short
+    elseif RUNTIME.triggerActive then
+        combatText = ("trigger ON → FIRING %s · shots %d — %s"):format(RUNTIME.triggerTarget, RUNTIME.triggerShots, short)
+    else
+        local why = TRIG.lastSkip ~= "" and TRIG.lastSkip or "no target"
+        combatText = ("trigger ON — waiting (%s) · shots %d — %s"):format(why, RUNTIME.triggerShots, short)
+    end
+    setReadout(ui.combatReadout, combatText)
+
+    local hitText
+    if CFG.HITLOG.Enabled ~= true then
+        hitText = "hit log OFF"
+    elseif not hitLogBound() then
+        hitText = "hit log ON — listener missing: " .. HITLOG.error
+    else
+        hitText = ("hits %d (local %d · server %d) · damage %d · dps(5s) %d · last %d"):format(
+            HITLOG.hits,
+            HITLOG.localHits,
+            HITLOG.remoteHits,
+            HITLOG.damage,
+            hitDps5s(os.clock()),
+            HITLOG.lastDamage
+        )
+    end
+    setReadout(ui.hitLogReadout, hitText)
+
+    local savedText
+    if configState.error ~= "" then
+        savedText = "config error: " .. configState.error
+    elseif configState.savedAt > 0 then
+        savedText = ("saved %s · %s"):format(CONFIG_PATH, os.date("%H:%M:%S", configState.savedAt))
+    else
+        savedText = CONFIG_PATH .. " (defaults — not saved yet)"
+    end
+    setReadout(ui.settingsReadout, savedText)
+end
+
+-- load saved config before the UI is built
+
+loadConfig()
+
+-- patch WeaponBallistics before the first shot of the session
+installBallistic()
+
+-- input helpers
+
+local function isKnownToggleKey(name)
+    if type(name) ~= "string" or name == "" then
+        return false
+    end
+    local ok, kc = pcall(function()
+        return Enum.KeyCode[name]
+    end)
+    return ok and kc ~= nil
+end
+
+local inputConn = nil
+
+-- UI (WindUI)
+
+local okWind, WindUI = pcall(function()
+    local source = game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+    return loadstring(source)()
+end)
+
+if okWind and type(WindUI) == "table" then
+    local okWin, win = pcall(function()
+        return WindUI:CreateWindow({
+            Title = "FF Zone Toolkit",
+            Icon = "crosshair",
+            Author = "aimbot · silent · ESP",
+            Folder = "FFZoneToolkit",
+            Size = UDim2.fromOffset(580, 480),
+            Theme = "Dark",
+            ToggleKey = nil, -- toggled by our own listener so the key is rebindable
+            Resizable = true,
+            User = { Enabled = true, Anonymous = false },
+        })
+    end)
+    if okWin and win then
+        window = win
+        ui.window = win
+
+        local espTab = win:Tab({ Title = "ESP", Icon = "eye" })
+        local aimTab = win:Tab({ Title = "Aimbot", Icon = "crosshair" })
+        local silentTab = win:Tab({ Title = "Silent", Icon = "target" })
+        local ballTab = win:Tab({ Title = "Ballistic", Icon = "zap" })
+        local settingsTab = win:Tab({ Title = "Settings", Icon = "settings" })
+
+        -- ESP tab
+
+        ui.espEnabled = espTab:Toggle({
+            Title = "ESP Enabled",
+            Desc = "Boxes, names, health bars and tracers on enemies (Drawing only — AntiESPClient cannot see it)",
+            Value = CFG.ESP.Enabled,
+            Callback = function(state)
+                CFG.ESP.Enabled = state == true
+                onChanged()
+            end,
+        })
+        ui.espTeamCheck = espTab:Toggle({
+            Title = "Team Check",
+            Desc = "Hide squadmates / allies (Damage:PlayerCanDamage)",
+            Value = CFG.ESP.TeamCheck,
+            Callback = function(state)
+                CFG.ESP.TeamCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.espBox = espTab:Toggle({
+            Title = "Box",
+            Value = CFG.ESP.Box,
+            Callback = function(state)
+                CFG.ESP.Box = state == true
+                onChanged()
+            end,
+        })
+        ui.espName = espTab:Toggle({
+            Title = "Name",
+            Value = CFG.ESP.Name,
+            Callback = function(state)
+                CFG.ESP.Name = state == true
+                onChanged()
+            end,
+        })
+        ui.espDist = espTab:Toggle({
+            Title = "Distance",
+            Value = CFG.ESP.Distance,
+            Callback = function(state)
+                CFG.ESP.Distance = state == true
+                onChanged()
+            end,
+        })
+        ui.espHealth = espTab:Toggle({
+            Title = "Health Bar",
+            Value = CFG.ESP.Health,
+            Callback = function(state)
+                CFG.ESP.Health = state == true
+                onChanged()
+            end,
+        })
+        ui.espTracer = espTab:Toggle({
+            Title = "Tracer",
+            Value = CFG.ESP.Tracer,
+            Callback = function(state)
+                CFG.ESP.Tracer = state == true
+                onChanged()
+            end,
+        })
+        ui.espVis = espTab:Toggle({
+            Title = "Visible Check",
+            Desc = "Dim targets behind cover (raycast, 0.12s cache)",
+            Value = CFG.ESP.VisibleCheck,
+            Callback = function(state)
+                CFG.ESP.VisibleCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.espMaxDist = espTab:Slider({
+            Title = "Max Distance",
+            Desc = "Studs — targets farther away are not drawn",
+            Value = { Min = 50, Max = 1500, Default = CFG.ESP.MaxDist },
+            Step = 25,
+            Callback = function(value)
+                CFG.ESP.MaxDist = value
+                onChanged()
+            end,
+        })
+        ui.hitLogEnabled = espTab:Toggle({
+            Title = "Hit Log (hit events)",
+            Desc = "Listens to Events.Hitmarker (fired by Gun.Shoot for every local trace hit) and Remotes.Hitmarker — every hit adds its damage number to the hit total / 5s DPS",
+            Value = CFG.HITLOG.Enabled,
+            Callback = function(state)
+                CFG.HITLOG.Enabled = state == true
+                if state == true and not hitLogBound() then
+                    connectHitLog()
+                end
+                onChanged()
+            end,
+        })
+        ui.hitLogOverlay = espTab:Toggle({
+            Title = "Hit Log Overlay",
+            Desc = "Draw the HIT LOG line at the top of the screen while in a match (Drawing text)",
+            Value = CFG.HITLOG.ShowOverlay,
+            Callback = function(state)
+                CFG.HITLOG.ShowOverlay = state == true
+                onChanged()
+            end,
+        })
+        ui.hitLogReadout = espTab:Paragraph({
+            Title = "Hit log status",
+            Desc = "loading…",
+        })
+
+        -- Aimbot tab
+
+        ui.aimEnabled = aimTab:Toggle({
+            Title = "Aimbot Enabled",
+            Desc = "Turns the camera onto the target inside the window the game's crosshair ray reads (render priority 4.0), so aim and bullets follow it",
+            Value = CFG.AIM.Enabled,
+            Callback = function(state)
+                CFG.AIM.Enabled = state == true
+                if state ~= true then
+                    STICKY.aim.model = nil
+                    RUNTIME.aimActive = false
+                end
+                onChanged()
+            end,
+        })
+        ui.aimTeamCheck = aimTab:Toggle({
+            Title = "Team Check",
+            Desc = "Never aim at teammates (Aimbot + Silent)",
+            Value = CFG.AIM.TeamCheck,
+            Callback = function(state)
+                CFG.AIM.TeamCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.aimWallCheck = aimTab:Toggle({
+            Title = "Visible Only (Wall Check)",
+            Desc = "Skip occluded candidates inside the picker and aim at the next visible enemy instead of losing the whole frame to a target behind cover",
+            Value = CFG.AIM.WallCheck,
+            Callback = function(state)
+                CFG.AIM.WallCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.aimSticky = aimTab:Toggle({
+            Title = "Sticky Target",
+            Desc = "Keep the current target while it stays in reach",
+            Value = CFG.AIM.Sticky,
+            Callback = function(state)
+                CFG.AIM.Sticky = state == true
+                onChanged()
+            end,
+        })
+        ui.aimHold = aimTab:Toggle({
+            Title = "Hold Right Mouse",
+            Desc = "Only aim while right mouse button is held (Aimbot only)",
+            Value = CFG.AIM.HoldToAim,
+            Callback = function(state)
+                CFG.AIM.HoldToAim = state == true
+                if state ~= true then
+                    STICKY.aim.model = nil
+                end
+                onChanged()
+            end,
+        })
+        ui.aimFov = aimTab:Slider({
+            Title = "FOV",
+            Desc = "Aim search radius in pixels around the crosshair",
+            Value = { Min = 20, Max = 600, Default = CFG.AIM.FOV },
+            Step = 5,
+            Callback = function(value)
+                CFG.AIM.FOV = value
+                onChanged()
+            end,
+        })
+        ui.aimSmooth = aimTab:Slider({
+            Title = "Smoothing",
+            Desc = "1 = snap, higher = slower camera",
+            Value = { Min = 1, Max = 30, Default = CFG.AIM.Smooth },
+            Step = 1,
+            Callback = function(value)
+                CFG.AIM.Smooth = value
+                onChanged()
+            end,
+        })
+        ui.aimMaxDist = aimTab:Slider({
+            Title = "Max Distance",
+            Desc = "Studs",
+            Value = { Min = 50, Max = 1000, Default = CFG.AIM.MaxDist },
+            Step = 25,
+            Callback = function(value)
+                CFG.AIM.MaxDist = value
+                onChanged()
+            end,
+        })
+        ui.aimHitbox = aimTab:Dropdown({
+            Title = "Hitbox",
+            Desc = "Head = centre of the game's own head box (WeaponBallistics.CajaCabeza) · Body = UpperTorso",
+            Values = { "Head", "Body" },
+            Value = CFG.AIM.Hitbox,
+            Callback = function(selected)
+                CFG.AIM.Hitbox = selected == "Body" and "Body" or "Head"
+                onChanged()
+            end,
+        })
+        ui.aimReadout = aimTab:Paragraph({
+            Title = "Status",
+            Desc = "loading…",
+        })
+
+        -- Auto Shoot (TriggerBot)
+
+        ui.trigEnabled = aimTab:Toggle({
+            Title = "Auto Shoot (TriggerBot)",
+            Desc = "Fires through the game's own mouse1 press/release while a bullet target is locked (Aimbot / Silent / HeadLock). Auto weapons (AK47, M4A1) stay held and fire at their native FireRate; Semi / Burst pulse with Hold + Gap",
+            Value = CFG.TRIGGER.Enabled,
+            Callback = function(state)
+                CFG.TRIGGER.Enabled = state == true
+                if state ~= true then
+                    triggerRelease()
+                    RUNTIME.triggerActive = false
+                    RUNTIME.triggerTarget = "-"
+                end
+                onChanged()
+            end,
+        })
+        ui.trigVisible = aimTab:Toggle({
+            Title = "Auto Shoot: Visible Only",
+            Desc = "Never fire if the line from the camera to the bullet target is blocked",
+            Value = CFG.TRIGGER.RequireVisible,
+            Callback = function(state)
+                CFG.TRIGGER.RequireVisible = state == true
+                onChanged()
+            end,
+        })
+        ui.trigAmmo = aimTab:Toggle({
+            Title = "Auto Shoot: Ammo / Reload Check",
+            Desc = "Skip firing with an empty magazine or while Mouse.Reticle == Reloading",
+            Value = CFG.TRIGGER.RequireAmmo,
+            Callback = function(state)
+                CFG.TRIGGER.RequireAmmo = state == true
+                onChanged()
+            end,
+        })
+        ui.trigHold = aimTab:Slider({
+            Title = "Auto Shoot: Hold (ms)",
+            Desc = "Semi / Burst weapons: how long mouse1 stays down per shot (10-500ms)",
+            Value = { Min = 10, Max = 500, Default = CFG.TRIGGER.HoldMs },
+            Step = 5,
+            Callback = function(value)
+                CFG.TRIGGER.HoldMs = value
+                onChanged()
+            end,
+        })
+        ui.trigGap = aimTab:Slider({
+            Title = "Auto Shoot: Gap (ms)",
+            Desc = "Semi / Burst weapons: pause after mouse1 is released before the next shot",
+            Value = { Min = 0, Max = 1000, Default = CFG.TRIGGER.GapMs },
+            Step = 10,
+            Callback = function(value)
+                CFG.TRIGGER.GapMs = value
+                onChanged()
+            end,
+        })
+        ui.trigAimErr = aimTab:Slider({
+            Title = "Auto Shoot: Aim Error (px)",
+            Desc = "When only the Aimbot camera is steering (Silent + HeadLock off), fire only once the target is this close to the screen centre",
+            Value = { Min = 1, Max = 100, Default = CFG.TRIGGER.AimError },
+            Step = 1,
+            Callback = function(value)
+                CFG.TRIGGER.AimError = value
+                onChanged()
+            end,
+        })
+        ui.combatReadout = aimTab:Paragraph({
+            Title = "Trigger status",
+            Desc = "loading…",
+        })
+
+        -- Silent Aim tab
+
+        ui.silentEnabled = silentTab:Toggle({
+            Title = "Silent Aim Enabled",
+            Desc = "Overwrites Mouse.WorldPosition each frame — bullets land on the target, camera stays still",
+            Value = CFG.SILENT.Enabled,
+            Callback = function(state)
+                CFG.SILENT.Enabled = state == true
+                if state ~= true then
+                    STICKY.silent.model = nil
+                    RUNTIME.silentActive = false
+                end
+                onChanged()
+            end,
+        })
+        ui.silentTeamCheck = silentTab:Toggle({
+            Title = "Team Check",
+            Value = CFG.SILENT.TeamCheck,
+            Callback = function(state)
+                CFG.SILENT.TeamCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.silentWallCheck = silentTab:Toggle({
+            Title = "Visible Only (Wall Check)",
+            Desc = "Skip occluded candidates inside the picker and take the next visible enemy in FOV",
+            Value = CFG.SILENT.WallCheck,
+            Callback = function(state)
+                CFG.SILENT.WallCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.silentSticky = silentTab:Toggle({
+            Title = "Sticky Target",
+            Value = CFG.SILENT.Sticky,
+            Callback = function(state)
+                CFG.SILENT.Sticky = state == true
+                onChanged()
+            end,
+        })
+        ui.silentFov = silentTab:Slider({
+            Title = "FOV",
+            Desc = "Silent search radius in pixels",
+            Value = { Min = 20, Max = 600, Default = CFG.SILENT.FOV },
+            Step = 5,
+            Callback = function(value)
+                CFG.SILENT.FOV = value
+                onChanged()
+            end,
+        })
+        ui.silentMaxDist = silentTab:Slider({
+            Title = "Max Distance",
+            Desc = "Studs",
+            Value = { Min = 50, Max = 1000, Default = CFG.SILENT.MaxDist },
+            Step = 25,
+            Callback = function(value)
+                CFG.SILENT.MaxDist = value
+                onChanged()
+            end,
+        })
+        ui.silentHitbox = silentTab:Dropdown({
+            Title = "Hitbox",
+            Values = { "Head", "Body" },
+            Value = CFG.SILENT.Hitbox,
+            Callback = function(selected)
+                CFG.SILENT.Hitbox = selected == "Body" and "Body" or "Head"
+                onChanged()
+            end,
+        })
+        silentTab:Paragraph({
+            Title = "How it works",
+            Desc = "Gun.Shoot() traces from the camera to Mouse.WorldPosition and fires Remotes.Hit for every hit. This writes the target point into the game's Mouse table (WorldPosition key) every render step; the game's own spread, range, head box and remotes do the rest.",
+        })
+        ui.silentReadout = silentTab:Paragraph({
+            Title = "Status",
+            Desc = "loading…",
+        })
+
+        -- Ballistic tab
+
+        ui.ballNoSpread = ballTab:Toggle({
+            Title = "No Spread — Straight Line",
+            Desc = "WeaponBallistics.ShotSpread is forced to 0, so every pellet flies in a straight line from the muzzle to Mouse.WorldPosition (no bloom, no pellet jitter)",
+            Value = CFG.BALLISTIC.NoSpread,
+            Callback = function(state)
+                CFG.BALLISTIC.NoSpread = state == true
+                onChanged()
+            end,
+        })
+        ui.ballNoRecoil = ballTab:Toggle({
+            Title = "No Recoil — Zero Kick",
+            Desc = "WeaponBallistics.RecoilKick returns 0, 0 — Events.Recoil fires an empty kick and the camera gets no shove / sway",
+            Value = CFG.BALLISTIC.NoRecoil,
+            Callback = function(state)
+                CFG.BALLISTIC.NoRecoil = state == true
+                onChanged()
+            end,
+        })
+        ui.ballHeadLock = ballTab:Toggle({
+            Title = "Head Lock — Every Bullet to the Head",
+            Desc = "Writes the nearest enemy's head hitbox into Mouse.WorldPosition every frame (works even with Silent and Aimbot off). Silent Aim ON overrides these settings with its own.",
+            Value = CFG.BALLISTIC.HeadLock,
+            Callback = function(state)
+                CFG.BALLISTIC.HeadLock = state == true
+                if state ~= true then
+                    STICKY.head.model = nil
+                    RUNTIME.headLockActive = false
+                end
+                onChanged()
+            end,
+        })
+        ui.ballHeadWall = ballTab:Toggle({
+            Title = "Visible Only (Wall Check)",
+            Desc = "Skip occluded heads inside the picker and lock the next visible enemy; if none is visible no fallback shot is taken",
+            Value = CFG.BALLISTIC.HeadWallCheck,
+            Callback = function(state)
+                CFG.BALLISTIC.HeadWallCheck = state == true
+                onChanged()
+            end,
+        })
+        ui.ballHeadFov = ballTab:Slider({
+            Title = "Head FOV",
+            Desc = "Search radius in pixels around the crosshair for the head lock",
+            Value = { Min = 20, Max = 600, Default = CFG.BALLISTIC.HeadFOV },
+            Step = 5,
+            Callback = function(value)
+                CFG.BALLISTIC.HeadFOV = value
+                onChanged()
+            end,
+        })
+        ui.ballHeadMaxDist = ballTab:Slider({
+            Title = "Head Max Distance",
+            Desc = "Studs",
+            Value = { Min = 50, Max = 1000, Default = CFG.BALLISTIC.HeadMaxDist },
+            Step = 25,
+            Callback = function(value)
+                CFG.BALLISTIC.HeadMaxDist = value
+                onChanged()
+            end,
+        })
+        ballTab:Paragraph({
+            Title = "How it works",
+            Desc = "The shared WeaponBallistics module is patched on its own fields: ShotSpread -> 0 turns WeaponBallistics.Directions into the camera ray itself (CFrame.new(muzzle, Mouse.WorldPosition).LookVector), RecoilKick -> 0 stops Events.Recoil before the camera Shove/Sway sees it. Head Lock / Silent write the target head into Modules.Mouse.WorldPosition after the game's crosshair ray, which is the exact point Gun.Shoot() traces to. If there is no enemy head inside Head FOV, Head Lock falls back to the nearest enemy body so no shot is wasted on the air beside the crosshair.",
+        })
+        ui.ballisticReadout = ballTab:Paragraph({
+            Title = "Status",
+            Desc = "loading…",
+        })
+
+        -- Settings tab
+
+        settingsTab:Paragraph({
+            Title = "Config",
+            Desc = "Saved to " .. CONFIG_PATH .. " in the executor workspace folder. Every change auto-saves after ~0.35s and is loaded on start.",
+        })
+        ui.toggleKeybind = settingsTab:Keybind({
+            Title = "GUI Toggle Key",
+            Desc = "Click the key box, then press the new key. Avoid RightShift (panic). Saved automatically.",
+            Value = CFG.UI.ToggleKey,
+            Blacklist = { "RightShift", "Escape", "Backspace", "Delete", "Tab" },
+            Callback = function() end,
+        })
+        local function syncToggleKey(keyName)
+            if not isKnownToggleKey(keyName) then
+                return
+            end
+            if CFG.UI.ToggleKey ~= keyName then
+                CFG.UI.ToggleKey = keyName
+                onChanged()
+            end
+        end
+        if ui.toggleKeybind and ui.toggleKeybind.UIElements and ui.toggleKeybind.UIElements.Keybind then
+            local kb = ui.toggleKeybind.UIElements.Keybind
+            local frame = kb.Frame
+            local label = frame and frame.Frame and frame.Frame.TextLabel
+            if label then
+                label:GetPropertyChangedSignal("Text"):Connect(function()
+                    local text = label.Text
+                    if type(text) == "string" and text ~= "" and text ~= "..." then
+                        syncToggleKey(text)
+                    end
+                end)
+            end
+        end
+        ui.showFov = settingsTab:Toggle({
+            Title = "Show FOV Circles",
+            Desc = "Draw the Aimbot / Silent FOV circles around the crosshair while in a match",
+            Value = CFG.UI.ShowFov,
+            Callback = function(state)
+                CFG.UI.ShowFov = state == true
+                onChanged()
+            end,
+        })
+        ui.settingsReadout = settingsTab:Paragraph({
+            Title = "Saved file",
+            Desc = "not saved yet",
+        })
+        settingsTab:Button({
+            Title = "Save Config Now",
+            Desc = "Write the current settings to disk immediately",
+            Callback = function()
+                local ok = saveConfig()
+                if window and window.Notify then
+                    pcall(function()
+                        window:Notify({
+                            Title = ok and "Config saved" or "Save failed",
+                            Content = ok and (CONFIG_PATH .. " written") or tostring(configState.error),
+                            Duration = 2.5,
+                        })
+                    end)
+                end
+            end,
+        })
+        settingsTab:Button({
+            Title = "Reload Saved Config",
+            Desc = "Discard unsaved edits and re-read the config file",
+            Callback = function()
+                local fresh = defaultConfig()
+                mergeInto(CFG, fresh)
+                local ok = loadConfig()
+                if ok then
+                    pushConfigToUI()
+                end
+                if window and window.Notify then
+                    pcall(function()
+                        window:Notify({
+                            Title = ok and "Config reloaded" or "Reload failed",
+                            Content = ok and (CONFIG_PATH .. " loaded") or tostring(configState.error or "no file"),
+                            Duration = 2.5,
+                        })
+                    end)
+                end
+            end,
+        })
+        settingsTab:Button({
+            Title = "Reset Defaults",
+            Desc = "Restore factory settings and save them",
+            Callback = function()
+                resetConfig()
+                if window and window.Notify then
+                    pcall(function()
+                        window:Notify({
+                            Title = "Defaults restored",
+                            Content = CONFIG_PATH .. " overwritten",
+                            Duration = 2.5,
+                        })
+                    end)
+                end
+            end,
+        })
+        settingsTab:Button({
+            Title = "PANIC — everything off",
+            Desc = "ESP, Aimbot and Silent Aim off at once (same as RightShift)",
+            Callback = function()
+                panic()
+            end,
+        })
+
+        pushConfigToUI()
+
+        pcall(function()
+            window:Notify({
+                Title = "FF Zone Toolkit ready",
+                Content = "RightControl = menu · RightShift = panic · ESP " .. (CFG.ESP.Enabled and "ON" or "OFF"),
+                Duration = 4,
+            })
+        end)
+    else
+        warn("[ffzone] WindUI window failed: " .. tostring(win))
+    end
+else
+    warn("[ffzone] WindUI failed to load: " .. tostring(WindUI))
+end
+
+inputConn = UserInputService.InputBegan:Connect(function(input, gpe)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then
+        return
+    end
+    local key = input.KeyCode and input.KeyCode.Name or nil
+    if not key then
+        return
+    end
+    if key == "RightShift" then
+        panic()
+        return
+    end
+    if gpe then
+        return
+    end
+    if window and CFG.UI.ToggleKey == key then
+        pcall(function()
+            window:Toggle()
+        end)
+    end
+end)
+
+-- start
+
+-- late bind: runs after the game's crosshair ray, so the write sticks until Heartbeat
+local lastSilentErr = 0
+local function onRenderLate()
+    if not silentPending then
+        return
+    end
+    local ok, err = pcall(function()
+        local mt = getMouseTable()
+        if mt then
+            mt.WorldPosition = silentPending
+        end
+    end)
+    if not ok then
+        local now = os.clock()
+        if now - lastSilentErr > 5 then
+            lastSilentErr = now
+            warn("[ffzone] silent error: " .. tostring(err))
+        end
+    end
+end
+
+pcall(function()
+    RunService:UnbindFromRenderStep(BIND_NAME)
+end)
+pcall(function()
+    RunService:UnbindFromRenderStep(SILENT_BIND_NAME)
+end)
+RunService:BindToRenderStep(BIND_NAME, RENDER_PRIORITY, onRender)
+RunService:BindToRenderStep(SILENT_BIND_NAME, SILENT_PRIORITY, onRenderLate)
+
+connectHitLog()
+
+local API = {}
+
+local function destroy()
+    if API._destroyed then
+        return
+    end
+    API._destroyed = true
+    saveConfig()
+    pcall(function()
+        RunService:UnbindFromRenderStep(BIND_NAME)
+    end)
+    pcall(function()
+        RunService:UnbindFromRenderStep(SILENT_BIND_NAME)
+    end)
+    silentPending = nil
+    triggerRelease()
+    RUNTIME.triggerActive = false
+    RUNTIME.triggerTarget = "-"
+    if HITLOG.localConn then
+        pcall(function()
+            HITLOG.localConn:Disconnect()
+        end)
+        HITLOG.localConn = nil
+    end
+    if HITLOG.remoteConn then
+        pcall(function()
+            HITLOG.remoteConn:Disconnect()
+        end)
+        HITLOG.remoteConn = nil
+    end
+    pcall(function()
+        hitOverlay:Remove()
+    end)
+    if inputConn then
+        inputConn:Disconnect()
+        inputConn = nil
+    end
+    for i = 1, #pool do
+        local s = pool[i]
+        if s then
+            for _, obj in pairs(s) do
+                pcall(function()
+                    obj:Remove()
+                end)
+            end
+        end
+    end
+    table.clear(pool)
+    slotHigh = 0
+    pcall(function()
+        fovAim:Remove()
+    end)
+    pcall(function()
+        fovSilent:Remove()
+    end)
+    pcall(function()
+        fovHead:Remove()
+    end)
+    pcall(restoreBallistic)
+    table.clear(occCache)
+    table.clear(occCacheBody)
+    STICKY.aim.model = nil
+    STICKY.silent.model = nil
+    STICKY.head.model = nil
+    RUNTIME.aimActive = false
+    RUNTIME.silentActive = false
+    RUNTIME.headLockActive = false
+    if ui.window then
+        local win = ui.window
+        ui.window = nil
+        window = nil
+        for _, method in ipairs({ "Destroy", "Remove", "Unload" }) do
+            local fn = win[method]
+            if type(fn) == "function" then
+                if pcall(fn, win) then
+                    break
+                end
+            end
+        end
+    end
+    local okCur, cur = pcall(function()
+        return getgenv().__ffzone
+    end)
+    if okCur and cur == API then
+        getgenv().__ffzone = nil
+    end
+end
+
+API.config = CFG
+API.runtime = RUNTIME
+API.panic = panic
+API.destroy = destroy
+API.saveConfig = saveConfig
+API.resetConfig = resetConfig
+API.loadConfig = function()
+    local fresh = defaultConfig()
+    mergeInto(CFG, fresh)
+    local ok = loadConfig()
+    if ok and pushConfigToUI then
+        pcall(pushConfigToUI)
+    end
+    return ok
+end
+API.status = function()
+    return {
+        esp = CFG.ESP.Enabled == true,
+        aim = CFG.AIM.Enabled == true,
+        silent = CFG.SILENT.Enabled == true,
+        espDrawn = RUNTIME.espDrawn,
+        entities = RUNTIME.entities,
+        enemies = RUNTIME.enemies,
+        allies = RUNTIME.allies,
+        aimActive = RUNTIME.aimActive,
+        aimTarget = RUNTIME.aimTarget,
+        silentActive = RUNTIME.silentActive,
+        silentTarget = RUNTIME.silentTarget,
+        silentOverrides = RUNTIME.silentOverrides,
+        headLockActive = RUNTIME.headLockActive,
+        overrideMode = RUNTIME.overrideMode,
+        overrideTarget = RUNTIME.overrideTarget,
+        noSpread = CFG.BALLISTIC.NoSpread == true,
+        noRecoil = CFG.BALLISTIC.NoRecoil == true,
+        headLock = CFG.BALLISTIC.HeadLock == true,
+        aimVisibleOnly = CFG.AIM.WallCheck == true,
+        silentVisibleOnly = CFG.SILENT.WallCheck == true,
+        headVisibleOnly = CFG.BALLISTIC.HeadWallCheck == true,
+        trigger = CFG.TRIGGER.Enabled == true,
+        triggerActive = RUNTIME.triggerActive,
+        triggerTarget = RUNTIME.triggerTarget,
+        triggerShots = RUNTIME.triggerShots,
+        triggerSkip = TRIG.lastSkip,
+        triggerHeld = TRIG.down,
+        triggerMode = TRIG.mode,
+        triggerRetries = TRIG.retries,
+        hitLog = CFG.HITLOG.Enabled == true,
+        hitLogConnected = HITLOG.localConn ~= nil,
+        hitLogRemote = HITLOG.remoteConn ~= nil,
+        hits = HITLOG.hits,
+        localHits = HITLOG.localHits,
+        remoteHits = HITLOG.remoteHits,
+        hitDamage = HITLOG.damage,
+        hitDps5s = hitDps5s(os.clock()),
+        lastHitDamage = HITLOG.lastDamage,
+        hitLogError = HITLOG.error,
+        ballisticHooked = BALLISTIC.installed,
+        ballisticError = BALLISTIC.err,
+        mouseTable = mouseTable ~= nil,
+        damageModule = DamageModule ~= nil,
+        lobby = lp:GetAttribute("LobbyStatus"),
+        configPath = CONFIG_PATH,
+        configLoaded = configState.loaded,
+        configError = configState.error,
+    }
+end
+API.debug = {
+    flags = FLAGS,
+    mouseTable = getMouseTable,
+    collectEntities = collectEntities,
+    selectTarget = selectTarget,
+    rayBlocked = rayBlocked,
+    isAlly = isAlly,
+    sticky = STICKY,
+    occCache = occCache,
+    occCacheBody = occCacheBody,
+    isVisibleCam = isVisibleCam,
+    isVisibleBody = isVisibleBody,
+    ballistic = BALLISTIC,
+    installBallistic = installBallistic,
+    restoreBallistic = restoreBallistic,
+    hitLog = HITLOG,
+    hitDps5s = hitDps5s,
+    trigger = TRIG,
+}
+API.resetHitLog = function()
+    HITLOG.hits = 0
+    HITLOG.damage = 0
+    HITLOG.localHits = 0
+    HITLOG.remoteHits = 0
+    HITLOG.lastDamage = 0
+    HITLOG.lastAt = 0
+    table.clear(HITLOG.recent)
+    RUNTIME.hitCount = 0
+    RUNTIME.hitDamage = 0
+    RUNTIME.lastHit = 0
+end
+
+getgenv().__ffzone = API
+
+if type(STATE) == "table" and type(STATE.onCleanup) == "function" then
+    STATE.onCleanup(destroy)
+end
+
+print(
+    ("[ffzone] loaded — ESP %s, Aimbot %s, Silent %s, toggle %s, panic RightShift, damage %s · ballistics: spread %s, recoil %s, headlock %s (hooks %s) · trigger %s, hitlog %s"):format(
+        CFG.ESP.Enabled and "on" or "off",
+        CFG.AIM.Enabled and "on" or "off",
+        CFG.SILENT.Enabled and "on" or "off",
+        tostring(CFG.UI.ToggleKey),
+        DamageModule and "ok" or "missing (squad fallback)",
+        CFG.BALLISTIC.NoSpread and "straight" or "game",
+        CFG.BALLISTIC.NoRecoil and "zero" or "game",
+        CFG.BALLISTIC.HeadLock and "on" or "off",
+        BALLISTIC.installed and "ok" or ("missing: " .. BALLISTIC.err),
+        CFG.TRIGGER.Enabled and "on" or "off",
+        hitLogBound() and "listening" or ("missing: " .. HITLOG.error)
+    )
+)
